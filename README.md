@@ -8,6 +8,7 @@ An unofficial, **work-in-progress** Stremio client for Fire TV devices running A
 - Select a season, episode, and stream. During playback, open the episode drawer to switch episodes.
 - Press the remote’s Play/Pause button to control playback, including when the controls are hidden. Focus the timeline and press Left or Right to seek. Hold the button to move faster. The player also has audio and subtitle controls.
 - Focus the volume bar and press OK, then Left or Right to change the volume. Press OK again when done. The app’s volume and mute do not change Dolby sound that the stick passes to the TV without decoding it. For those films, use the remote’s volume buttons or set the stick’s sound output to PCM.
+- In Matroska (`.mkv`) files with several audio languages, the audio menu switches between them. The film opens again at the same moment, so there is a short pause.
 - Resume on the Mac after watching on Fire TV, or the other way around. When the countdown ends, the player looks for the same source on the next episode. Cancel the countdown to stop, or select a source manually if the previous provider is unavailable.
 - Resume keeps your bookmark until the player reaches it. If the saved source repeatedly rejects the seek, the **Resume** button can try an MP4 for the same episode from the same add-on. When you pick a stream yourself, **Try another source at…** lets you switch at the saved time.
 - Adjust timing, size and vertical position for external subtitles and embedded tracks that expose text cues. Other embedded tracks use Vega’s caption renderer.

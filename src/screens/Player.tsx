@@ -87,6 +87,20 @@ type Props = {
   ) => Promise<void>;
   onPosition?: (seconds: number, duration: number, finished?: boolean) => void;
 };
+type EngineAudio = {track: number; language: string; name?: string};
+/** The language and name of an audio track that the engine listed. */
+function engineLabel(t: EngineAudio, n: number) {
+  const language =
+    t.language && t.language !== 'und' ? languageName(t.language) : '';
+  if (
+    t.name &&
+    language &&
+    !t.name.toLowerCase().includes(language.toLowerCase())
+  )
+    return `${language} · ${t.name}`;
+  return t.name || language || 'Track ' + (n + 1);
+}
+
 export function Player({
   stream,
   back,
@@ -221,6 +235,39 @@ export function Player({
   );
   // What the viewer had chosen, to choose it again after reopening.
   const kept = useRef({paused: false, audio: -1, text: -1});
+  // Audio tracks of a Matroska file, from the engine. The TV's player lists
+  // none for a file it plays from an address, so the engine puts the chosen
+  // track first, which is the one the player plays.
+  const [engineAudio, setEngineAudio] = useState<{
+    tracks: EngineAudio[];
+    chosen: number;
+  }>();
+  const [findingAudio, setFindingAudio] = useState(false);
+  const audioWanted = useRef(0);
+  const audioAsked = useRef(0);
+  const audioSource = useRef('');
+  const audioFailed = useRef(false);
+  useEffect(() => {
+    setEngineAudio(undefined);
+    setFindingAudio(false);
+    audioFailed.current = false;
+    audioWanted.current = audioAsked.current = 0;
+    audioSource.current = '';
+  }, [src]);
+  useEffect(() => {
+    if (!engineAudio || audioWanted.current || !audioLanguage) return;
+    if (automaticTracks.current.audio) return;
+    automaticTracks.current.audio = true;
+    const name = languageName(audioLanguage).toLowerCase();
+    const match = engineAudio.tracks.find(
+      (t) =>
+        languageCode(t.language) === audioLanguage ||
+        (!!t.name && t.name.toLowerCase().includes(name)),
+    );
+    // The player's clock opens it again with this one.
+    if (match && match.track !== engineAudio.chosen)
+      audioWanted.current = match.track;
+  }, [engineAudio, audioLanguage]);
   useLayoutEffect(() => {
     opened.current = address;
     partStart.current = offset.current = part?.start ?? 0;
@@ -244,13 +291,16 @@ export function Player({
   async function findPart(source: string, target: number, from: number) {
     if (seekable.current) return undefined;
     engineUsed.current = true;
+    audioAsked.current = audioWanted.current;
+    const asked = audioAsked.current
+      ? `${source}#stremio-audio=${audioAsked.current}`
+      : source;
     try {
-      const found = JSON.parse(
-        await TorrentEngine.openAt(source, target, from),
-      );
+      const found = JSON.parse(await TorrentEngine.openAt(asked, target, from));
       if (typeof found.url !== 'string' || !Number.isFinite(found.start))
         return undefined;
       partWorked.current = true;
+      noteEngineAudio(found);
       return found as {url: string; start: number};
     } catch (e) {
       if (/not a Matroska|from the middle/.test(String(e)))
@@ -562,16 +612,9 @@ export function Player({
     if (v.readyState >= 1) {
       chooseAgain(v);
       if (audioLanguage && !automaticTracks.current.audio) {
-        const tracks = Array.from(
-          v.audioTracks as unknown as ArrayLike<AudioTrack>,
-        );
-        const track = tracks.find(
-          (t) => languageCode(t.language) === audioLanguage,
-        );
-        if (track) {
-          track.enabled = true;
+        const index = audioTracksOf(v).findIndex((t) => preferred(t));
+        if (index >= 0 && pickAudio(v, index))
           automaticTracks.current.audio = true;
-        }
       }
       if (captions && subtitleLanguage && !automaticTracks.current.subtitles) {
         const tracks = Array.from(
@@ -596,6 +639,17 @@ export function Player({
         offset.current = 0;
     }
     if (reopening.current === 'loading' && started) reopened(v);
+    if (started && !seekable.current && v.readyState >= 1) {
+      if (audioLanguage && !audioSource.current && audioChoices(v).length < 2)
+        lookUpEngineAudio();
+      // A language chosen from the engine's list: open the film again here.
+      if (
+        audioWanted.current &&
+        audioWanted.current !== audioAsked.current &&
+        !reopening.current
+      )
+        reopenAt(filmTime(v), -1, true);
+    }
     const rawDuration = filmLength(v);
     const d = Number.isFinite(rawDuration) ? rawDuration : 0;
     const t = playerTime + offset.current;
@@ -715,10 +769,14 @@ export function Player({
   }
   function failSkip(target: number) {
     endSkip();
-    const failure =
+    warn(
       'This source did not skip to ' +
-      formatTime(target * 1000) +
-      '. Another source may work better.';
+        formatTime(target * 1000) +
+        '. Another source may work better.',
+    );
+  }
+  /** Shows a message for a few seconds. */
+  function warn(failure: string) {
     say(failure);
     wake();
     if (failureTimer.current !== undefined) clearTimeout(failureTimer.current);
@@ -727,8 +785,35 @@ export function Player({
       8000,
     );
   }
-  /** Skips by opening the film again at the target. */
-  async function reopenAt(target: number, from: number) {
+  function noteEngineAudio(found: {audio?: unknown; chosen?: unknown}) {
+    if (!Array.isArray(found.audio)) return;
+    const tracks = (found.audio as EngineAudio[]).filter(
+      (t) => !!t && Number.isFinite(t.track) && typeof t.language === 'string',
+    );
+    setEngineAudio({tracks, chosen: Number(found.chosen) || tracks[0]?.track});
+  }
+  /** Asks the engine once which audio tracks a Matroska file has. */
+  async function lookUpEngineAudio() {
+    if (audioSource.current === src || seekable.current) return;
+    const source = (audioSource.current = src);
+    audioFailed.current = false;
+    setFindingAudio(true);
+    try {
+      const found = JSON.parse(
+        await TorrentEngine.openAt(source + '#stremio-tracks', 0, 0),
+      );
+      if (audioSource.current === source) noteEngineAudio(found);
+    } catch (e) {
+      if (audioSource.current !== source) return;
+      if (/not a Matroska|from the middle/.test(String(e)))
+        seekable.current = true;
+      // Opening the menu again asks again.
+      else audioFailed.current = true;
+    }
+    if (audioSource.current === source) setFindingAudio(false);
+  }
+  /** Skips, or changes the language, by opening the film again at the target. */
+  async function reopenAt(target: number, from: number, forAudio = false) {
     const mine = ++turn.current;
     reopening.current = 'finding';
     const found = await findPart(src, target, from);
@@ -749,26 +834,63 @@ export function Player({
       return;
     }
     reopening.current = undefined;
+    if (forAudio) {
+      // The film plays on in the language it had.
+      audioWanted.current = audioAsked.current = engineAudio?.chosen ?? 0;
+      warn(
+        'This source could not change the audio language. Another source may work better.',
+      );
+    }
     if (resume.current > 0) {
       resumeAttempt.current = {count: 0, at: 0, matchedAt: -1};
       update();
+    } else if (forAudio) {
+      return;
     } else if (partWorked.current || !v) {
       // The player would refuse it as well.
       latest.current.time = v ? filmTime(v) : from;
       failSkip(target);
     } else seekInPlayer(v, target);
   }
+  function audioTracksOf(v: Video) {
+    return Array.from(
+      (v.audioTracks ?? []) as unknown as ArrayLike<AudioTrack>,
+    );
+  }
+  /** Whether two entries of the player's list are one track. */
+  function sameTrack(a: AudioTrack, b: AudioTrack) {
+    return a === b || (a.id !== undefined && a.id !== null && a.id === b.id);
+  }
+  /** The preferred language, from the track's language or its name. */
+  function preferred(track: AudioTrack) {
+    if (languageCode(track.language) === audioLanguage) return true;
+    const name = languageName(audioLanguage).toLowerCase();
+    return !!track.label && track.label.toLowerCase().includes(name);
+  }
+  /** Each audio track once, with its place in the player's list. */
+  function audioChoices(v: Video) {
+    const tracks = audioTracksOf(v);
+    return tracks
+      .map((track, index) => ({track, index}))
+      .filter(
+        ({track, index}) =>
+          tracks.findIndex((other) => sameTrack(other, track)) === index,
+      );
+  }
+  /** Plays only the chosen audio track. Enabling one leaves the others on. */
+  function pickAudio(v: Video, index: number) {
+    const tracks = audioTracksOf(v);
+    const chosen = tracks[index];
+    if (!chosen) return false;
+    tracks.forEach((track) => {
+      if (!sameTrack(track, chosen) && track.enabled) track.enabled = false;
+    });
+    if (!chosen.enabled) chosen.enabled = true;
+    return true;
+  }
   function chooseAgain(v: Video) {
     const {audio, text} = kept.current;
-    if (audio >= 0) {
-      const track = (v.audioTracks as unknown as ArrayLike<AudioTrack>)?.[
-        audio
-      ];
-      if (track) {
-        if (!track.enabled) track.enabled = true;
-        kept.current.audio = -1;
-      }
-    }
+    if (audio >= 0 && pickAudio(v, audio)) kept.current.audio = -1;
     if (text >= 0) {
       const tracks = Array.from(
         (v.textTracks ?? []) as unknown as ArrayLike<TextTrack>,
@@ -804,6 +926,9 @@ export function Player({
       landing.current?.target ?? (resume.current || latest.current.time);
     turn.current++;
     seekable.current = true;
+    // The file itself plays its first audio track.
+    setEngineAudio(undefined);
+    audioWanted.current = audioAsked.current = 0;
     reopening.current = undefined;
     endSkip();
     resume.current = target;
@@ -1024,10 +1149,10 @@ export function Player({
   const [cc, setCc] = useState(captions);
 
   const audioList =
-    panel === 'Audio' && video.current
-      ? Array.from(
-          video.current.audioTracks as unknown as ArrayLike<AudioTrack>,
-        )
+    panel === 'Audio' && video.current ? audioChoices(video.current) : [];
+  const engineList =
+    panel === 'Audio' && audioList.length < 2 && engineAudio
+      ? engineAudio.tracks
       : [];
   const subtitleList =
     panel === 'Subtitles' && video.current
@@ -1466,7 +1591,12 @@ export function Player({
               <PlayerControl
                 icon="audio"
                 label="Audio tracks"
-                onPress={() => setPanel('Audio')}
+                onPress={() => {
+                  setPanel('Audio');
+                  const v = video.current;
+                  if (audioFailed.current) audioSource.current = '';
+                  if (v && audioChoices(v).length < 2) lookUpEngineAudio();
+                }}
                 onFocus={wake}
               />
               {!!episodes.length && (
@@ -1590,23 +1720,49 @@ export function Player({
                 onPress={() => setPanel(undefined)}
               />
               {panel === 'Audio' &&
+                engineList.length > 1 &&
+                engineList.map((t, n) => (
+                  <MenuItem
+                    key={'engine' + t.track}
+                    label={
+                      (t.track === engineAudio?.chosen ? '✓  ' : '') +
+                      engineLabel(t, n)
+                    }
+                    onPress={() => {
+                      setPanel(undefined);
+                      automaticTracks.current.audio = true;
+                      if (t.track === engineAudio?.chosen) return;
+                      audioWanted.current = t.track;
+                      const v = video.current;
+                      if (v && !reopening.current) reopenAt(filmTime(v), -1, true);
+                    }}
+                  />
+                ))}
+              {panel === 'Audio' &&
+                engineList.length < 2 &&
                 (audioList.length ? (
-                  audioList.map((t, i) => (
+                  audioList.map(({track: t, index: i}, n) => (
                     <MenuItem
                       key={i}
                       label={
                         (t.enabled ? '✓  ' : '') +
-                        (t.label || t.language || 'Track ' + (i + 1))
+                        (t.label ||
+                          (t.language && languageName(t.language)) ||
+                          'Track ' + (n + 1))
                       }
                       onPress={() => {
                         automaticTracks.current.audio = true;
-                        t.enabled = true;
+                        if (video.current) pickAudio(video.current, i);
                         setPanel(undefined);
                       }}
                     />
                   ))
                 ) : (
-                  <Text style={styles.time}>Default audio track</Text>
+                  <Text style={styles.time}>
+                    {findingAudio
+                      ? 'Looking for audio tracks…'
+                      : 'Default audio track'}
+                  </Text>
                 ))}
               {panel === 'Subtitles' && (
                 <>

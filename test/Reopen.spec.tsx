@@ -16,7 +16,13 @@ jest.mock('@amazon-devices/react-native-kepler', () => ({
 }));
 // Simulated minutes take a while on a busy computer.
 jest.setTimeout(30000);
-type Track = {language: string; label: string; enabled: boolean; mode: string};
+type Track = {
+  id?: number | string;
+  language: string;
+  label: string;
+  enabled: boolean;
+  mode: string;
+};
 type Events = Record<
   'onPause' | 'onEnded' | 'onError' | 'onPlaying',
   () => void
@@ -62,11 +68,15 @@ class mockPlayer {
       enabled,
       mode: 'disabled',
     });
-    this.audioTracks = [track('eng', true), track('spa', false)];
+    this.audioTracks = mockTv.audio?.() ?? [
+      track('eng', true),
+      track('spa', false),
+    ];
     this.textTracks = [track('eng', false), track('por', false)];
   }
 }
 const mockTv = {
+  audio: undefined as undefined | (() => Track[]),
   delay: 1000,
   absolute: false,
   broken: false,
@@ -166,6 +176,7 @@ function leave() {
 beforeEach(() => {
   jest.useFakeTimers();
   Object.assign(mockTv, {
+    audio: undefined,
     delay: 1000,
     absolute: false,
     broken: false,
@@ -306,15 +317,14 @@ it('keeps the sound, subtitles, speed and pause that were chosen', async () => {
     captions: true,
   });
   await wait(2000);
-  expect(now().audioTracks[1].enabled).toBe(true);
-  now().audioTracks[0].enabled = false;
+  expect(now().audioTracks.map((t) => t.enabled)).toEqual([false, true]);
   fireEvent.press(screen.getByLabelText('Playback speed'));
   fireEvent.press(screen.getByText('1.5×'));
   await act(async () => now().pause());
   await tap('forward');
   await wait(4000);
   expect(mockTv.players).toHaveLength(2);
-  expect(now().audioTracks[1].enabled).toBe(true);
+  expect(now().audioTracks.map((t) => t.enabled)).toEqual([false, true]);
   expect(now().textTracks.map((t) => t.mode)).toEqual(['disabled', 'showing']);
   expect(now().playbackRate).toBe(1.5);
   expect(now().paused).toBe(true);
@@ -388,6 +398,19 @@ it('stops the engine when the viewer leaves', async () => {
   await wait(2000);
 });
 
+it('plays only the audio track that was chosen', async () => {
+  await open();
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  fireEvent.press(screen.getByText('spa'));
+  expect(now().audioTracks.map((t) => t.enabled)).toEqual([false, true]);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  fireEvent.press(screen.getByText('✓  spa'));
+  expect(now().audioTracks.map((t) => t.enabled)).toEqual([false, true]);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  fireEvent.press(screen.getByText('eng'));
+  expect(now().audioTracks.map((t) => t.enabled)).toEqual([true, false]);
+});
+
 it('changes the volume with left and right on the volume bar', async () => {
   engine();
   await open();
@@ -416,4 +439,171 @@ it('changes the volume with left and right on the volume bar', async () => {
   await wait(4000);
   expect(mockTv.players).toHaveLength(2);
   expect([now().volume, now().muted]).toEqual([0.1, false]);
+});
+
+// A list that repeats its first track: 0, 0, 1.
+function listedTwice(languages: string[], labels = languages) {
+  const on = languages.map((_, i) => i === 0);
+  const track = (id: number) => ({
+    id,
+    language: languages[id],
+    label: labels[id],
+    mode: 'disabled',
+    get enabled() {
+      return on[id];
+    },
+    set enabled(value: boolean) {
+      on[id] = value;
+    },
+  });
+  mockTv.audio = () => [track(0), track(0), track(1)];
+  return on;
+}
+
+it('lists each audio track once and switches between them', async () => {
+  const on = listedTwice(['eng', 'spa'], ['', '']);
+  await open();
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  expect(screen.getByText('✓  English')).toBeTruthy();
+  expect(screen.getAllByText(/English|Spanish/)).toHaveLength(2);
+  fireEvent.press(screen.getByText('Spanish'));
+  expect(on).toEqual([false, true]);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  fireEvent.press(screen.getByText('English'));
+  expect(on).toEqual([true, false]);
+});
+
+it('finds the preferred language by the track name as well', async () => {
+  const on = listedTwice(['', ''], ['English 5.1', 'Spanish (Latin America)']);
+  await open({audioLanguage: languageCode('spa')});
+  await wait(1000);
+  expect(on).toEqual([false, true]);
+});
+
+// The engine lists three audio tracks of the file and plays the one asked for.
+const engineTracks = [
+  {track: 1, language: 'eng'},
+  {track: 3, language: 'spa', name: 'Latino'},
+  {track: 4, language: 'fr-CA'},
+];
+function audioFromEngine() {
+  engine();
+  const plain = mockOpenAt.getMockImplementation()!;
+  mockOpenAt.mockImplementation(
+    async (address: string, seconds: number, from: number) => {
+      if (address.endsWith('#stremio-tracks'))
+        return JSON.stringify({url: '', start: 0, audio: engineTracks});
+      const asked = /#stremio-audio=(\d+)$/.exec(address);
+      const found = JSON.parse(
+        await plain(address.replace(/#stremio-.*$/, ''), seconds, from),
+      );
+      return JSON.stringify({
+        ...found,
+        audio: engineTracks,
+        chosen: asked ? Number(asked[1]) : 1,
+      });
+    },
+  );
+}
+
+it('switches the language through the engine when the TV player lists none', async () => {
+  mockTv.audio = () => [];
+  audioFromEngine();
+  await open();
+  await wait(5000);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  await wait(200);
+  expect(mockOpenAt.mock.calls[0][0]).toBe(
+    'https://example.org/film.mkv#stremio-tracks',
+  );
+  expect(screen.getByText('✓  English')).toBeTruthy();
+  expect(screen.getByText('French')).toBeTruthy();
+  fireEvent.press(screen.getByText('Spanish · Latino'));
+  await wait(3000);
+  const [address, target, from] = mockOpenAt.mock.calls[1];
+  expect(address).toBe('https://example.org/film.mkv#stremio-audio=3');
+  expect(target).toBeGreaterThan(4);
+  expect(target).toBeLessThan(8);
+  expect(from).toBe(-1);
+  expect(now().src).toBe('http://127.0.0.1:6000/1');
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  expect(screen.getByText('✓  Spanish · Latino')).toBeTruthy();
+  fireEvent.press(screen.getByText('Close'));
+  // A skip keeps the language.
+  await tap('forward');
+  await wait(3000);
+  expect(mockOpenAt.mock.calls[2][0]).toBe(
+    'https://example.org/film.mkv#stremio-audio=3',
+  );
+  expect(mockOpenAt).toHaveBeenCalledTimes(3);
+});
+
+it('plays the preferred language through the engine', async () => {
+  mockTv.audio = () => [];
+  audioFromEngine();
+  await open({audioLanguage: languageCode('fre')});
+  await wait(4000);
+  expect(mockOpenAt.mock.calls.map((call) => call[0])).toEqual([
+    'https://example.org/film.mkv#stremio-tracks',
+    'https://example.org/film.mkv#stremio-audio=4',
+  ]);
+  expect(mockOpenAt.mock.calls[1][2]).toBe(-1);
+  expect(now().src).toBe('http://127.0.0.1:6000/1');
+});
+
+it('asks again for the audio tracks when the menu is opened again', async () => {
+  mockTv.audio = () => [];
+  refuse('the source could not be reached');
+  await open();
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  expect(screen.getByText('Looking for audio tracks…')).toBeTruthy();
+  await wait(200);
+  expect(screen.getByText('Default audio track')).toBeTruthy();
+  expect(mockOpenAt).toHaveBeenCalledTimes(1);
+  fireEvent.press(screen.getByText('Close'));
+  audioFromEngine();
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  await wait(200);
+  expect(screen.getByText('✓  English')).toBeTruthy();
+});
+
+it('keeps the language when the engine cannot change it', async () => {
+  mockTv.audio = () => [];
+  audioFromEngine();
+  await open();
+  await wait(5000);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  await wait(200);
+  refuse('the source could not be reached');
+  fireEvent.press(screen.getByText('French'));
+  await wait(2000);
+  expect(screen.getByText(/could not change the audio language/)).toBeTruthy();
+  expect(screen.queryByText(/did not skip/)).toBeNull();
+  // The film was left alone and the engine is not asked over and over.
+  expect(mockOpenAt).toHaveBeenCalledTimes(2);
+  expect(mockTv.players).toHaveLength(1);
+  expect(mockTv.seeks).toEqual([]);
+  // Choosing it again tries again.
+  audioFromEngine();
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  expect(screen.getByText('✓  English')).toBeTruthy();
+  fireEvent.press(screen.getByText('French'));
+  await wait(3000);
+  expect(now().src).toBe('http://127.0.0.1:6000/1');
+});
+
+it('shows no language as chosen after returning to the source itself', async () => {
+  mockTv.audio = () => [];
+  audioFromEngine();
+  await open();
+  await wait(5000);
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  await wait(200);
+  mockTv.broken = true;
+  fireEvent.press(screen.getByText('French'));
+  await wait(6000);
+  expect(now().src).toBe('https://example.org/film.mkv');
+  fireEvent.press(screen.getByLabelText('Audio tracks'));
+  expect(screen.queryByText('✓  French')).toBeNull();
+  expect(screen.getByText('Default audio track')).toBeTruthy();
 });
