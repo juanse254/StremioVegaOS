@@ -51,7 +51,14 @@ func StopStream() { gate.Lock(); defer gate.Unlock(); stop(); stopRestarts() }
 func OpenAt(address *C.char, seconds, from C.double) *C.char {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	found, err := restartAt(ctx, C.GoString(address), float64(seconds), float64(from))
+	base, audio, list := choices(C.GoString(address))
+	var found *restart
+	var err error
+	if list {
+		found, err = audioTracks(ctx, base)
+	} else {
+		found, err = restartWith(ctx, base, float64(seconds), float64(from), audio)
+	}
 	if err != nil {
 		return C.CString("Error: " + err.Error())
 	}

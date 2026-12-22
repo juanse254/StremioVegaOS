@@ -39,6 +39,11 @@ const (
 	idTrackEntry          = 0xAE
 	idTrackNumber         = 0xD7
 	idTrackType           = 0x83
+	idFlagDefault         = 0x88
+	idCodecID             = 0x86
+	idName                = 0x536E
+	idLanguage            = 0x22B59C
+	idLanguageBCP47       = 0x22B59D
 	idCues                = 0x1C53BB6B
 	idCuePoint            = 0xBB
 	idCueTime             = 0xB3
@@ -264,6 +269,7 @@ type movie struct {
 	scale    float64 // seconds in one tick
 	duration float64 // ticks
 	video    uint64
+	audio    []audioTrack
 	data     int64 // where the positions inside the file count from
 	end      int64
 	first    int64 // the first cluster
@@ -354,20 +360,38 @@ func load(ctx context.Context, address string) (*movie, error) {
 	})
 	_, _, head, _ = element(m.tracks)
 	children(m.tracks[head:], func(id uint32, _ int, track []byte) {
-		if id != idTrackEntry || m.video != 0 {
+		if id != idTrackEntry {
 			return
 		}
 		var n, kind uint64
+		var language, bcp47, name, codec string
+		text := func(b []byte) string { return strings.TrimRight(string(b), "\x00") }
 		children(track, func(id uint32, _ int, body []byte) {
 			switch id {
 			case idTrackNumber:
 				n = number(body)
 			case idTrackType:
 				kind = number(body)
+			case idLanguage:
+				language = text(body)
+			case idLanguageBCP47:
+				bcp47 = text(body)
+			case idName:
+				name = text(body)
+			case idCodecID:
+				codec = text(body)
 			}
 		})
-		if kind == 1 {
+		switch {
+		case kind == 1 && m.video == 0:
 			m.video = n
+		case kind == 2 && n > 0:
+			if bcp47 != "" {
+				language = bcp47
+			} else if language == "" {
+				language = "eng" // what Matroska means when it says nothing
+			}
+			m.audio = append(m.audio, audioTrack{n, language, name, codec})
 		}
 	})
 	if m.video == 0 {
@@ -403,6 +427,99 @@ func load(ctx context.Context, address string) (*movie, error) {
 	m.cues = kept
 	sort.SliceStable(m.cues, func(i, j int) bool { return m.cues[i].time < m.cues[j].time })
 	return m, nil
+}
+
+// audioTrack is an audio track of a movie, as the app lists it.
+type audioTrack struct {
+	Track    uint64 `json:"track"`
+	Language string `json:"language"`
+	Name     string `json:"name,omitempty"`
+	Codec    string `json:"codec,omitempty"`
+}
+
+// playing tells which audio track the player takes: the first one, unless
+// another is asked for and the movie has it.
+func (m *movie) playing(audio uint64) uint64 {
+	for _, a := range m.audio {
+		if a.Track == audio {
+			return audio
+		}
+	}
+	if len(m.audio) > 0 {
+		return m.audio[0].Track
+	}
+	return 0
+}
+
+// tracksFor gives the Tracks element with the chosen audio track first among
+// the audio tracks. The player on Vega plays the first one and offers no choice.
+func (m *movie) tracksFor(audio uint64) []byte {
+	if len(m.audio) < 2 || m.playing(audio) != audio || m.audio[0].Track == audio {
+		return m.tracks
+	}
+	_, _, head, _ := element(m.tracks)
+	body := m.tracks[head:]
+	type child struct {
+		raw   []byte
+		audio uint64 // the track number of an audio track
+	}
+	var all []child
+	children(body, func(id uint32, at int, inner []byte) {
+		_, _, h, _ := element(body[at:])
+		raw := bytes.Clone(body[at : at+h+len(inner)])
+		c := child{raw: raw}
+		switch id {
+		case idCRC32:
+			raw[0] = idVoid // the checksum no longer holds
+		case idTrackEntry:
+			var n, kind uint64
+			children(raw[h:], func(id uint32, _ int, b []byte) {
+				switch id {
+				case idTrackNumber:
+					n = number(b)
+				case idTrackType:
+					kind = number(b)
+				}
+			})
+			if kind == 2 {
+				c.audio = n
+			}
+			children(raw[h:], func(id uint32, at int, b []byte) {
+				switch {
+				case id == idCRC32:
+					raw[h+at] = idVoid
+				case id == idFlagDefault && kind == 2 && len(b) == 1:
+					b[0] = 0
+					if n == audio {
+						b[0] = 1
+					}
+				}
+			})
+		}
+		all = append(all, c)
+	})
+	var order []child // the audio tracks in their new order
+	for _, c := range all {
+		if c.audio == audio {
+			order = append(order, c)
+		}
+	}
+	for _, c := range all {
+		if c.audio != 0 && c.audio != audio {
+			order = append(order, c)
+		}
+	}
+	out := bytes.Clone(m.tracks[:head])
+	for _, c := range all {
+		if c.audio != 0 {
+			c, order = order[0], order[1:]
+		}
+		out = append(out, c.raw...)
+	}
+	if len(out) != len(m.tracks) {
+		return m.tracks
+	}
+	return out
 }
 
 // lookup finds where a SeekHead says that an element is, or -1.
@@ -657,7 +774,7 @@ type part struct {
 	start float64
 }
 
-func (m *movie) part(ctx context.Context, at cue) (*part, error) {
+func (m *movie) part(ctx context.Context, at cue, audio uint64) (*part, error) {
 	w := &window{ctx: ctx, src: m.src, step: 64 << 10}
 	pos := at.cluster
 	inner := at.inner
@@ -687,7 +804,7 @@ func (m *movie) part(ctx context.Context, at cue) (*part, error) {
 				return next, nil, err
 			}
 			time := uint64(max(0, int64(c.time)+int64(ticks)))
-			return next, m.compose(c, pos, time), nil
+			return next, m.compose(c, pos, time, audio), nil
 		}
 		if inner >= 0 {
 			if _, found, err := try(c.body + inner); err == nil && found != nil {
@@ -738,7 +855,7 @@ func sized(id uint32, size int64) []byte {
 	return binary.BigEndian.AppendUint64(b, 1<<56|uint64(size))
 }
 
-func (m *movie) compose(c cluster, from int64, ticks uint64) *part {
+func (m *movie) compose(c cluster, from int64, ticks uint64, audio uint64) *part {
 	start := m.seconds(ticks)
 	info := bytes.Clone(m.info)
 	_, _, head, _ := element(info)
@@ -759,7 +876,7 @@ func (m *movie) compose(c cluster, from int64, ticks uint64) *part {
 	front := bytes.Clone(m.ebml)
 	front = append(front, sized(idSegment, -1)...)
 	front = append(front, info...)
-	front = append(front, m.tracks...)
+	front = append(front, m.tracksFor(audio)...)
 	size := int64(-1)
 	if c.end >= 0 {
 		size = int64(len(c.stamp)) + c.end - from
@@ -889,13 +1006,56 @@ func serveRestart(w http.ResponseWriter, r *http.Request) {
 }
 
 type restart struct {
-	URL   string  `json:"url"`
-	Start float64 `json:"start"`
+	URL    string       `json:"url"`
+	Start  float64      `json:"start"`
+	Audio  []audioTrack `json:"audio,omitempty"`
+	Chosen uint64       `json:"chosen,omitempty"` // the audio track it plays
+}
+
+// choices reads what the app adds to an address for the engine: the address
+// itself still goes to the source unchanged.
+func choices(address string) (base string, audio uint64, list bool) {
+	if base, ok := strings.CutSuffix(address, "#stremio-tracks"); ok {
+		return base, 0, true
+	}
+	if at := strings.LastIndex(address, "#stremio-audio="); at >= 0 {
+		if n, err := strconv.ParseUint(address[at+len("#stremio-audio="):], 10, 64); err == nil {
+			return address[:at], n, false
+		}
+	}
+	return address, 0, false
+}
+
+// audioTracks lists the audio tracks of a Matroska source.
+func audioTracks(ctx context.Context, address string) (*restart, error) {
+	if !strings.HasPrefix(address, "http://") && !strings.HasPrefix(address, "https://") {
+		return nil, errors.New("only web addresses can be opened")
+	}
+	restarts.mu.Lock()
+	m, stops := restarts.movie, restarts.stops
+	restarts.mu.Unlock()
+	if m == nil || m.src.address != address {
+		var err error
+		if m, err = load(ctx, address); err != nil {
+			return nil, err
+		}
+		restarts.mu.Lock()
+		if restarts.stops == stops {
+			restarts.movie = m
+		}
+		restarts.mu.Unlock()
+	}
+	return &restart{Audio: m.audio, Chosen: m.playing(0)}, nil
 }
 
 // restartAt offers the movie from the target on, in seconds. A from below zero
 // asks for the last point up to the target, as when resuming.
 func restartAt(ctx context.Context, address string, target, from float64) (*restart, error) {
+	return restartWith(ctx, address, target, from, 0)
+}
+
+// restartWith also puts the chosen audio track first, by its track number.
+func restartWith(ctx context.Context, address string, target, from float64, audio uint64) (*restart, error) {
 	if !strings.HasPrefix(address, "http://") && !strings.HasPrefix(address, "https://") {
 		return nil, errors.New("only web addresses can be opened")
 	}
@@ -918,7 +1078,7 @@ func restartAt(ctx context.Context, address string, target, from float64) (*rest
 		for i, c := range m.cues {
 			times[i] = m.seconds(c.time)
 		}
-		p, err = m.part(ctx, m.cues[pick(times, target, from)])
+		p, err = m.part(ctx, m.cues[pick(times, target, from)], audio)
 	}
 	if length := m.duration * m.scale; length > 0 {
 		target = min(target, length)
@@ -931,7 +1091,7 @@ func restartAt(ctx context.Context, address string, target, from float64) (*rest
 		}
 		var at cue
 		if at, err = m.search(ctx, target-back); err == nil {
-			p, err = m.part(ctx, at)
+			p, err = m.part(ctx, at, audio)
 		}
 		if p != nil && target < from && p.start >= from-0.5 && at.cluster > m.first && back < 60 {
 			p = nil
@@ -970,5 +1130,5 @@ func restartAt(ctx context.Context, address string, target, from float64) (*rest
 		delete(restarts.parts, restarts.order[0])
 		restarts.order = restarts.order[1:]
 	}
-	return &restart{restarts.base + path, p.start}, nil
+	return &restart{restarts.base + path, p.start, m.audio, m.playing(audio)}, nil
 }

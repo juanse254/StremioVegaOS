@@ -24,6 +24,7 @@ type layout struct {
 	checksum bool
 	offset   uint64 // time of the first frame
 	double   bool   // 8-byte duration
+	audio    bool   // more audio tracks, which have no frames
 }
 
 func el(id uint32, body []byte) []byte {
@@ -61,9 +62,21 @@ func film(l layout) (file []byte, frames []frame) {
 		info = append(el(idCRC32, []byte{1, 2, 3, 4}), info...)
 	}
 	head := el(idInfo, info)
-	head = append(head, el(idTracks, append(
+	tracks := append(
 		el(idTrackEntry, append(num(idTrackNumber, 1), num(idTrackType, 2)...)),
-		el(idTrackEntry, append(num(idTrackNumber, 2), num(idTrackType, 1)...))...))...)
+		el(idTrackEntry, append(num(idTrackNumber, 2), num(idTrackType, 1)...))...)
+	if l.audio {
+		entry := func(parts ...[]byte) []byte { return el(idTrackEntry, bytes.Join(parts, nil)) }
+		tracks = bytes.Join([][]byte{
+			entry(num(idTrackNumber, 1), num(idTrackType, 2), el(idCodecID, []byte("A_EAC3")), el(idLanguage, []byte("eng\x00")), el(idFlagDefault, []byte{1})),
+			el(idCRC32, []byte{1, 2, 3, 4}),
+			entry(num(idTrackNumber, 2), num(idTrackType, 1)),
+			entry(num(idTrackNumber, 3), num(idTrackType, 2), el(idLanguage, []byte("spa")), el(idName, []byte("Latino")), el(idFlagDefault, []byte{0})),
+			entry(num(idTrackNumber, 4), num(idTrackType, 2), el(idLanguage, []byte("fre")), el(idLanguageBCP47, []byte("fr-CA"))),
+			entry(num(idTrackNumber, 5), num(idTrackType, 2)),
+		}, nil)
+	}
+	head = append(head, el(idTracks, tracks)...)
 	var clusters []byte
 	var at []int // of each cluster
 	var inner []int
@@ -524,5 +537,106 @@ func TestRestartRealFiles(t *testing.T) {
 				t.Logf("to %.1f: starts at %.2f, ready in %v, status %d, %d bytes", length*share, got.Start, took, resp.StatusCode, len(b))
 			}
 		})
+	}
+}
+
+// trackOrder reads the track numbers in the Tracks element of a file, and
+// which tracks say that they are the default, and whether it has a checksum.
+func trackOrder(t *testing.T, b []byte) (order []uint64, defaults []uint64, checksum bool) {
+	t.Helper()
+	for pos := 0; pos < len(b); {
+		id, size, head, ok := element(b[pos:])
+		if !ok {
+			t.Fatalf("broken element at %d", pos)
+		}
+		pos += head
+		if id == idSegment {
+			continue
+		}
+		if id == idTracks {
+			children(b[pos:pos+int(size)], func(id uint32, _ int, entry []byte) {
+				checksum = checksum || id == idCRC32
+				if id != idTrackEntry {
+					return
+				}
+				var n uint64
+				children(entry, func(id uint32, _ int, body []byte) {
+					switch id {
+					case idTrackNumber:
+						n = number(body)
+					case idFlagDefault:
+						if number(body) == 1 {
+							defaults = append(defaults, n)
+						}
+					}
+				})
+				order = append(order, n)
+			})
+			return
+		}
+		pos += int(size)
+	}
+	t.Fatal("no tracks")
+	return
+}
+
+func TestRestartAudioChoice(t *testing.T) {
+	file, frames := film(layout{cues: "front", audio: true})
+	address := serve(t, &source{file: file, ranges: true})
+	list, err := audioTracks(context.Background(), address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []audioTrack{{1, "eng", "", "A_EAC3"}, {3, "spa", "Latino", ""}, {4, "fr-CA", "", ""}, {5, "eng", "", ""}}
+	if fmt.Sprint(list.Audio) != fmt.Sprint(want) || list.Chosen != 1 || list.URL != "" {
+		t.Fatalf("listed %+v", list)
+	}
+	for _, c := range []struct {
+		audio, chosen   uint64
+		order, defaults string
+	}{
+		{0, 1, "[1 2 3 4 5]", "[1]"},
+		{1, 1, "[1 2 3 4 5]", "[1]"},
+		{3, 3, "[3 2 1 4 5]", "[3]"},
+		{5, 5, "[5 2 1 3 4]", "[]"},
+		{9, 1, "[1 2 3 4 5]", "[1]"},
+	} {
+		got, err := restartWith(context.Background(), address, 301.5, -1, c.audio)
+		if err != nil {
+			t.Fatalf("audio %d: %v", c.audio, err)
+		}
+		b, _ := get(t, got.URL, "")
+		order, defaults, checksum := trackOrder(t, b)
+		if got.Chosen != c.chosen || fmt.Sprint(order) != c.order || fmt.Sprint(defaults) != c.defaults || len(got.Audio) != 4 {
+			t.Errorf("audio %d: plays %d, tracks %v, defaults %v", c.audio, got.Chosen, order, defaults)
+		}
+		// A checksum stays only on tracks left as they were.
+		if checksum != (c.order == "[1 2 3 4 5]") {
+			t.Errorf("audio %d: checksum %v", c.audio, checksum)
+		}
+		_, seen := demux(t, b)
+		from := 0
+		for frames[from].track != 2 || !frames[from].key || math.Abs(float64(frames[from].time)/1000-got.Start) > 0.0005 {
+			from++
+		}
+		same(t, seen, frames[from:])
+	}
+}
+
+func TestChoicesInTheAddress(t *testing.T) {
+	for _, c := range []struct {
+		address, base string
+		audio         uint64
+		list          bool
+	}{
+		{"http://127.0.0.1:5000/film.mkv#stremio-audio=3", "http://127.0.0.1:5000/film.mkv", 3, false},
+		{"https://example.org/a.mkv?k=1#stremio-tracks", "https://example.org/a.mkv?k=1", 0, true},
+		{"https://example.org/a.mkv#part", "https://example.org/a.mkv#part", 0, false},
+		{"https://example.org/a.mkv#stremio-audio=x", "https://example.org/a.mkv#stremio-audio=x", 0, false},
+	} {
+		base, audio, list := choices(c.address)
+		if base != c.base || audio != c.audio || list != c.list {
+			t.Errorf("%s: %s %d %v", c.address, base, audio, list)
+		}
 	}
 }
