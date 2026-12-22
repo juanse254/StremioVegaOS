@@ -128,12 +128,17 @@ export function Player({
     | 'Streams'
     | 'Episodes'
     | 'Cast'
-    | 'Options'
-    | 'Volume';
+    | 'Options';
   const [panel, setPanel] = useState<Panel>();
   const [scale, setScale] = useState<'fit' | 'fill'>('fit');
   const [volume, setVolume] = useState(1);
   const [slider, setSlider] = useState<'seek' | 'volume'>();
+  // Left and right change the volume while this is on.
+  const [adjusting, setAdjusting] = useState(false);
+  const volumeNow = useRef(1);
+  useEffect(() => {
+    if (!visible) setAdjusting(false);
+  }, [visible]);
   const ordered = React.useMemo(
     () =>
       [...episodes].sort(
@@ -1049,6 +1054,7 @@ export function Player({
     const next = Math.max(0, Math.min(1, value));
     v.muted = next === 0;
     v.volume = next;
+    volumeNow.current = next;
     setVolume(next);
     wake();
   }
@@ -1066,6 +1072,16 @@ export function Player({
       return;
     }
     const key = e.eventKeyAction === 0 ? event : undefined;
+    if (
+      adjusting &&
+      slider === 'volume' &&
+      !panel &&
+      (event === 'left' || event === 'right')
+    ) {
+      const step = event === 'left' ? -0.1 : 0.1;
+      changeVolume(Math.round((volumeNow.current + step) * 10) / 10);
+      return;
+    }
     if (
       !panel &&
       // The timeline takes a moment to get focus after a first press.
@@ -1280,6 +1296,7 @@ export function Player({
               </Text>
             )}
             {(slider === 'seek' ||
+              slider === 'volume' ||
               preview !== undefined ||
               skippingTo !== undefined) && (
               <Text
@@ -1288,6 +1305,12 @@ export function Player({
                   ? formatTime(preview * 1000)
                   : skippingTo !== undefined
                   ? 'Skipping to ' + formatTime(skippingTo * 1000) + '…'
+                  : slider === 'volume'
+                  ? adjusting
+                    ? '◀   Volume ' +
+                      Math.round(volume * 100) +
+                      '%   ▶     OK when done'
+                    : 'Volume ' + Math.round(volume * 100) + '% · OK to change'
                   : '◀   Seek   ▶     Hold to move faster'}
               </Text>
             )}
@@ -1375,47 +1398,58 @@ export function Player({
                 onPress={() => changeVolume(volume ? 0 : 1)}
                 onFocus={wake}
               />
-              <Pressable
-                accessibilityRole="adjustable"
-                accessibilityLabel="Volume"
-                onFocus={() => {
-                  setSlider('volume');
-                  wake();
-                }}
-                onBlur={() => setSlider(undefined)}
-                onPress={() => setPanel('Volume')}
-                style={{
-                  width: dp(70),
-                  height: dp(30),
-                  justifyContent: 'center',
-                  marginLeft: dp(4),
-                }}>
-                <View
+              {/* While adjusting, left and right stay on the bar. */}
+              <TVFocusGuideView
+                trapFocusLeft={adjusting}
+                trapFocusRight={adjusting}>
+                <Pressable
+                  accessibilityRole="adjustable"
+                  accessibilityLabel="Volume"
+                  onFocus={() => {
+                    setSlider('volume');
+                    wake();
+                  }}
+                  onBlur={() => {
+                    setSlider(undefined);
+                    setAdjusting(false);
+                  }}
+                  onPress={() => {
+                    setAdjusting((on) => !on);
+                    wake();
+                  }}
                   style={{
-                    height: dp(3),
-                    backgroundColor: '#70636a',
-                    borderRadius: dp(3),
+                    width: dp(70),
+                    height: dp(30),
+                    justifyContent: 'center',
+                    marginLeft: dp(4),
                   }}>
                   <View
                     style={{
-                      width: `${volume * 100}%`,
-                      height: '100%',
-                      backgroundColor: 'white',
-                      alignItems: 'flex-end',
-                      justifyContent: 'center',
+                      height: dp(adjusting ? 5 : 3),
+                      backgroundColor: '#70636a',
+                      borderRadius: dp(3),
                     }}>
                     <View
                       style={{
-                        width: dp(7),
-                        height: dp(7),
-                        borderRadius: dp(4),
-                        backgroundColor:
-                          slider === 'volume' ? '#ac92ff' : 'white',
-                      }}
-                    />
+                        width: `${volume * 100}%`,
+                        height: '100%',
+                        backgroundColor: 'white',
+                        alignItems: 'flex-end',
+                        justifyContent: 'center',
+                      }}>
+                      <View
+                        style={{
+                          width: dp(adjusting ? 9 : 7),
+                          height: dp(adjusting ? 9 : 7),
+                          borderRadius: dp(4),
+                          backgroundColor:
+                            slider === 'volume' ? '#ac92ff' : 'white',
+                        }}
+                      />
+                    </View>
                   </View>
-                </View>
-              </Pressable>
+                </Pressable>
+              </TVFocusGuideView>
               <View style={{flex: 1}} />
               <PlayerControl
                 icon="speed"
@@ -1652,19 +1686,6 @@ export function Player({
                     }
                     detail={'Variant ' + (i + 1)}
                     onPress={() => chooseExternal(sub)}
-                  />
-                ))}
-              {panel === 'Volume' &&
-                [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1].map((n) => (
-                  <MenuItem
-                    key={n}
-                    label={
-                      (n === volume ? '✓  ' : '') + Math.round(n * 100) + '%'
-                    }
-                    onPress={() => {
-                      changeVolume(n);
-                      setPanel(undefined);
-                    }}
                   />
                 ))}
               {panel === 'Playback speed' &&

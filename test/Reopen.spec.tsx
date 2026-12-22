@@ -387,3 +387,33 @@ it('stops the engine when the viewer leaves', async () => {
   expect(mockStop).toHaveBeenCalledTimes(1);
   await wait(2000);
 });
+
+it('changes the volume with left and right on the volume bar', async () => {
+  engine();
+  await open();
+  const bar = screen.getByLabelText('Volume');
+  fireEvent(bar, 'focus');
+  expect(screen.getByText('Volume 100% · OK to change')).toBeTruthy();
+  fireEvent.press(bar);
+  for (let i = 0; i < 4; i++) await tap('left');
+  expect(now().volume).toBeCloseTo(0.6);
+  await tap('right');
+  expect(now().volume).toBeCloseTo(0.7);
+  expect(screen.getByText(/Volume 70%/)).toBeTruthy();
+  for (let i = 0; i < 9; i++) await tap('left');
+  expect([now().volume, now().muted]).toEqual([0, true]);
+  await tap('right');
+  expect([now().volume, now().muted]).toEqual([0.1, false]);
+  // Neither the film nor the engine was asked to move.
+  expect(mockOpenAt).not.toHaveBeenCalled();
+  expect(mockTv.seeks).toEqual([]);
+  fireEvent.press(bar);
+  await tap('left');
+  expect(now().volume).toBeCloseTo(0.1);
+  // A skip keeps the chosen volume.
+  fireEvent(bar, 'blur');
+  await tap('forward');
+  await wait(4000);
+  expect(mockTv.players).toHaveLength(2);
+  expect([now().volume, now().muted]).toEqual([0.1, false]);
+});
